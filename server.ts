@@ -2457,7 +2457,7 @@ app.get('/api/sync', async (req: Request, res: Response) => {
     preferences: reqUser
       ? { ...defaultUserPreferences, ...(userPreferences[reqUser.id] || {}) }
       : defaultUserPreferences,
-    databaseStatus: mongoRuntime.ready ? 'MongoDB Atlas aktif' : 'Cloud database belum terhubung',
+    databaseStatus: mysqlRuntime.ready ? 'MySQL Cloud aktif' : 'Cloud database belum terhubung',
     lastSaved: databaseLastSaved,
     timestamp: Date.now(),
   });

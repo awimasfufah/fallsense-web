@@ -1,0 +1,8 @@
+{
+  "name": "FallSense - Sistem Deteksi Jatuh Lansia",
+  "description": "Sistem monitoring real-time deteksi jatuh lansia berbasis IoT dengan integrasi sensor MPU-9250, MAX30102, telemetri SVM, dan manajemen pasien.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -7,8 +7,8 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
-import { MongoClient } from 'mongodb';
-import type { Collection, Document } from 'mongodb';
+import mysql from 'mysql2/promise';
+import type { Pool, RowDataPacket } from 'mysql2/promise';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -655,80 +655,114 @@ function markExistingNotificationsAsRead() {
   );
 }
 
-// MongoDB Atlas is the durable source shared by every web/device session.
-const mongoUri = process.env.MONGODB_URI;
-const mongoDatabaseName = process.env.MONGODB_DB_NAME || 'fallsense';
+// MySQL is the durable source shared by every web/device session.
+const mysqlUri = process.env.MYSQL_URL || process.env.DATABASE_URL;
 
-type MongoRuntimeState = {
-  client: MongoClient | null;
-  stateCollection: Collection<any> | null;
-  activityCollection: Collection<AccountAuditLogItem> | null;
-  simulationCollection: Collection<any> | null;
-  telemetryCollection: Collection<any> | null;
+type MysqlRuntimeState = {
+  pool: Pool | null;
   ready: boolean;
   connectionPromise: Promise<void> | null;
   lastConnectionAttemptAt: number;
 };
 
 type FallsenseGlobal = typeof globalThis & {
-  __fallsenseMongo?: MongoRuntimeState;
+  __fallsenseMysql?: MysqlRuntimeState;
 };
 
-const mongoRuntime = ((globalThis as FallsenseGlobal).__fallsenseMongo ??= {
-  client: null,
-  stateCollection: null,
-  activityCollection: null,
-  simulationCollection: null,
-  telemetryCollection: null,
+const mysqlRuntime = ((globalThis as FallsenseGlobal).__fallsenseMysql ??= {
+  pool: null,
   ready: false,
   connectionPromise: null,
   lastConnectionAttemptAt: 0,
 });
 
-async function connectMongoState() {
-  if (!mongoUri || mongoRuntime.ready) return;
-  if (mongoRuntime.connectionPromise) return mongoRuntime.connectionPromise;
-  // Do not block every browser request when Atlas is temporarily unreachable.
-  // The app can render its safe local snapshot while the next cooldown window
-  // retries the durable connection.
-  if (Date.now() - mongoRuntime.lastConnectionAttemptAt < 15000) return;
-  mongoRuntime.lastConnectionAttemptAt = Date.now();
+async function connectMysqlState() {
+  if (!mysqlUri || mysqlRuntime.ready) return;
+  if (mysqlRuntime.connectionPromise) return mysqlRuntime.connectionPromise;
+  if (Date.now() - mysqlRuntime.lastConnectionAttemptAt < 15000) return;
+  mysqlRuntime.lastConnectionAttemptAt = Date.now();
 
-  mongoRuntime.connectionPromise = (async () => {
+  mysqlRuntime.connectionPromise = (async () => {
     try {
-      mongoRuntime.client = new MongoClient(mongoUri, {
-        serverSelectionTimeoutMS: 2000,
-        connectTimeoutMS: 2000,
-        maxPoolSize: 10,
-        maxIdleTimeMS: 60000,
+      const pool = mysql.createPool({
+        uri: mysqlUri,
+        waitForConnections: true,
+        connectionLimit: 10,
+        queueLimit: 0,
+        connectTimeout: 5000,
       });
-      await mongoRuntime.client.connect();
-      const database = mongoRuntime.client.db(mongoDatabaseName);
-      mongoRuntime.stateCollection = database.collection('app_state');
-      mongoRuntime.activityCollection = database.collection('activity_logs') as Collection<AccountAuditLogItem>;
-      mongoRuntime.simulationCollection = database.collection('simulation_events');
-      mongoRuntime.telemetryCollection = database.collection('telemetry_samples');
-      await mongoRuntime.activityCollection.createIndex({ id: 1 }, { unique: true });
-      await mongoRuntime.simulationCollection.createIndex({ id: 1 }, { unique: true });
-      await mongoRuntime.simulationCollection.createIndex({ createdAt: -1 });
-      await mongoRuntime.telemetryCollection.createIndex({ patientId: 1, timestamp: -1 });
-      await mongoRuntime.telemetryCollection.createIndex({ receivedAt: -1 }, { expireAfterSeconds: 2592000 });
-      await mongoRuntime.activityCollection.createIndex({ date: 1, time: 1 });
-      mongoRuntime.ready = true;
-      console.log(`[MongoDB] Connected to Atlas database ${mongoDatabaseName}`);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS app_state (
+          id VARCHAR(64) PRIMARY KEY,
+          state_json LONGTEXT NOT NULL,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS activity_logs (
+          id VARCHAR(64) PRIMARY KEY,
+          time_str VARCHAR(32),
+          date_str VARCHAR(64),
+          action VARCHAR(64),
+          user_name VARCHAR(120),
+          user_email VARCHAR(150),
+          user_role VARCHAR(64),
+          details TEXT,
+          status VARCHAR(32),
+          device VARCHAR(255),
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS simulation_events (
+          id VARCHAR(64) PRIMARY KEY,
+          patient_id VARCHAR(64),
+          patient_name VARCHAR(120),
+          event_type VARCHAR(32),
+          title VARCHAR(255),
+          svm DOUBLE,
+          severity VARCHAR(32),
+          confirmed TINYINT(1) DEFAULT 0,
+          simulation_kind VARCHAR(32),
+          notes TEXT,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS telemetry_samples (
+          id BIGINT AUTO_INCREMENT PRIMARY KEY,
+          patient_id VARCHAR(64) NOT NULL,
+          timestamp_ms BIGINT NOT NULL,
+          svm DOUBLE NOT NULL,
+          roll INT NOT NULL,
+          pitch INT NOT NULL,
+          yaw INT NOT NULL,
+          heart_rate INT NOT NULL,
+          spo2 INT NOT NULL,
+          battery INT DEFAULT 100,
+          device VARCHAR(120),
+          ip_address VARCHAR(64),
+          received_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_patient_ts (patient_id, timestamp_ms)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
+
+      mysqlRuntime.pool = pool;
+      mysqlRuntime.ready = true;
+      console.log('[MySQL] Connected and tables verified');
     } catch (error) {
-      mongoRuntime.client = null;
-      mongoRuntime.stateCollection = null;
-      mongoRuntime.activityCollection = null;
-      mongoRuntime.simulationCollection = null;
-      mongoRuntime.telemetryCollection = null;
-      mongoRuntime.ready = false;
-      mongoRuntime.connectionPromise = null;
-      console.warn('[MongoDB] Connection unavailable; using local JSON fallback.', error);
+      mysqlRuntime.pool = null;
+      mysqlRuntime.ready = false;
+      mysqlRuntime.connectionPromise = null;
+      console.warn('[MySQL] Connection unavailable; using local JSON fallback.', error);
     }
   })();
 
-  return mongoRuntime.connectionPromise;
+  return mysqlRuntime.connectionPromise;
 }
 
 function getPersistentState() {
@@ -747,19 +781,24 @@ function getPersistentState() {
   };
 }
 
-async function saveSimulationEvent(event: EventItem, kind: 'fall' | 'anomaly', triggeredBy?: UserAccount | null) {
-  if (!mongoRuntime.simulationCollection) return;
-  await mongoRuntime.simulationCollection.updateOne(
-    { id: event.id },
-    {
-      $set: {
-        ...event,
-        simulationKind: kind,
-        triggeredBy: triggeredBy ? { id: triggeredBy.id, email: triggeredBy.email, role: triggeredBy.role } : null,
-        createdAt: new Date(),
-      },
-    },
-    { upsert: true },
+async function saveSimulationEvent(event: EventItem, kind: 'fall' | 'anomaly', _triggeredBy?: UserAccount | null) {
+  if (!mysqlRuntime.pool) return;
+  await mysqlRuntime.pool.execute(
+    `INSERT INTO simulation_events (id, patient_id, patient_name, event_type, title, svm, severity, confirmed, simulation_kind, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE confirmed = VALUES(confirmed), notes = VALUES(notes)`,
+    [
+      event.id,
+      event.patientId,
+      event.patientName,
+      event.type,
+      event.title,
+      event.svm,
+      event.severity,
+      event.confirmed ? 1 : 0,
+      kind,
+      event.notes || '',
+    ]
   );
 }
 
@@ -776,52 +815,59 @@ async function saveTelemetrySample(sample: {
   device?: string;
   ipAddress?: string;
 }) {
-  if (!mongoRuntime.telemetryCollection) return;
-  await mongoRuntime.telemetryCollection.insertOne({
-    ...sample,
-    receivedAt: new Date(),
-  });
+  if (!mysqlRuntime.pool) return;
+  await mysqlRuntime.pool.execute(
+    `INSERT INTO telemetry_samples (patient_id, timestamp_ms, svm, roll, pitch, yaw, heart_rate, spo2, battery, device, ip_address)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      sample.patientId,
+      sample.timestamp,
+      sample.svm,
+      sample.roll,
+      sample.pitch,
+      sample.yaw,
+      sample.heartRate,
+      sample.spo2,
+      sample.battery ?? 100,
+      sample.device ?? 'ESP 32 + MPU-9250',
+      sample.ipAddress ?? '',
+    ]
+  );
 }
 
 async function saveDatabaseToMongo() {
-  await connectMongoState();
-  if (!mongoRuntime.stateCollection) {
-    const message = 'MongoDB state collection is unavailable; the server cannot persist this update centrally.';
-    if (process.env.VERCEL === '1') throw new Error(message);
-    console.warn(`[MongoDB] ${message}`);
+  await connectMysqlState();
+  if (!mysqlRuntime.pool) {
+    console.warn('[MySQL] Pool unavailable; skipping remote sync.');
     return;
   }
   try {
-    await mongoRuntime.stateCollection.updateOne(
-      { _id: 'fallsense-state' },
-      { $set: { ...getPersistentState(), updatedAt: new Date() } },
-      { upsert: true },
+    const serialized = JSON.stringify(getPersistentState());
+    await mysqlRuntime.pool.execute(
+      `INSERT INTO app_state (id, state_json) VALUES ('fallsense-state', ?)
+       ON DUPLICATE KEY UPDATE state_json = VALUES(state_json)`,
+      [serialized]
     );
   } catch (error) {
-    console.error('[MongoDB] State sync failed:', error);
+    console.error('[MySQL] State sync failed:', error);
     throw error;
   }
 }
 
 async function loadDatabaseFromMongo() {
-  await connectMongoState();
-  if (!mongoRuntime.stateCollection) {
-    console.warn('[MongoDB] Load skipped: MONGODB_URI is missing or connection is unavailable.');
-    return;
-  }
+  await connectMysqlState();
+  if (!mysqlRuntime.pool) return;
   try {
-    const loaded = await mongoRuntime.stateCollection.findOne({ _id: 'fallsense-state' });
-    if (!loaded) {
+    const [rows] = await mysqlRuntime.pool.query<RowDataPacket[]>(
+      `SELECT state_json FROM app_state WHERE id = 'fallsense-state' LIMIT 1`
+    );
+    if (!rows || rows.length === 0) {
       await saveDatabaseToMongo();
       return;
     }
-    // Always replace arrays, including empty arrays. This is required so deletes
-    // (especially deleting the last record) propagate to every browser/device.
+    const loaded = JSON.parse(String(rows[0].state_json));
     if (Array.isArray(loaded.userAccounts)) {
       userAccounts = loaded.userAccounts as UserAccount[];
-      // Rehydrate authenticated sessions after a request lands on another
-      // serverless instance. Tokens remain server-side and are never returned
-      // by account-management endpoints.
       userAccounts.forEach((account) => {
         if (account.sessionToken) activeTokens.set(account.sessionToken, account);
       });
@@ -834,10 +880,6 @@ async function loadDatabaseFromMongo() {
     notificationReadStatusVersion = CURRENT_NOTIFICATION_READ_STATUS_VERSION;
     if (needsReadStatusMigration) markExistingNotificationsAsRead();
     if (Array.isArray(loaded.accountAuditLogs)) accountAuditLogs = loaded.accountAuditLogs as AccountAuditLogItem[];
-    if (mongoRuntime.activityCollection) {
-      const activityLogs = await mongoRuntime.activityCollection.find({}).sort({ _id: -1 }).limit(500).toArray();
-      if (activityLogs.length > 0) accountAuditLogs = activityLogs.reverse();
-    }
     if (loaded.telegramConfig) {
       telegramConfig = {
         ...telegramConfig,
@@ -852,9 +894,8 @@ async function loadDatabaseFromMongo() {
     if (loaded.lastSaved) databaseLastSaved = String(loaded.lastSaved);
     sanitizeNotificationLocations(notifications);
     if (needsReadStatusMigration) await saveDatabaseToDisk();
-    console.log('[MongoDB] Shared state restored from Atlas');
   } catch (error) {
-    console.warn('[MongoDB] State load failed; local JSON remains available.', error);
+    console.warn('[MySQL] State load failed; local JSON remains available.', error);
   }
 }
 
@@ -1034,12 +1075,13 @@ function addAccountAuditLog(
   broadcastRealtimeUpdate('activity_changed', { log: newLog });
   // The caller persists the complete mutation. Saving here without awaiting it
   // caused overlapping snapshots to overwrite newer simulation/confirmation data.
-  void mongoRuntime.activityCollection?.updateOne(
-    { id: newLog.id },
-    { $set: newLog },
-    { upsert: true },
+  void mysqlRuntime.pool?.execute(
+    `INSERT INTO activity_logs (id, time_str, date_str, action, user_name, user_email, user_role, details, status, device)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE details = VALUES(details)`,
+    [newLog.id, newLog.time, newLog.date, newLog.action, newLog.userName, newLog.userEmail, newLog.userRole, newLog.details, newLog.status, newLog.device || '']
   ).catch((error) => {
-    console.warn('[MongoDB] Activity log insert failed; snapshot fallback remains available.', error);
+    console.warn('[MySQL] Activity log insert failed:', error);
   });
   return newLog;
 }
@@ -1336,25 +1378,28 @@ function getPatientTelemetryForRange(patientId: string, range: '1m' | '5m' | '1h
 }
 
 async function getPersistedTelemetryForRange(patientId: string, range: '1m' | '5m' | '1h'): Promise<TelemetryHistoryPoint[]> {
-  const collection = mongoRuntime.telemetryCollection;
-  if (!collection) return getPatientTelemetryForRange(patientId, range);
+  if (!mysqlRuntime.pool) return getPatientTelemetryForRange(patientId, range);
 
   const rangeMs = range === '1m' ? 60_000 : range === '5m' ? 300_000 : 3_600_000;
-  const samples = await collection
-    .find({ patientId, timestamp: { $gte: Date.now() - rangeMs } })
-    .sort({ timestamp: 1 })
-    .limit(2000)
-    .toArray();
+  const minTs = Date.now() - rangeMs;
+  const [samples] = await mysqlRuntime.pool.query<RowDataPacket[]>(
+    `SELECT timestamp_ms, svm, roll, pitch, yaw, heart_rate, spo2
+     FROM telemetry_samples
+     WHERE patient_id = ? AND timestamp_ms >= ?
+     ORDER BY timestamp_ms ASC
+     LIMIT 2000`,
+    [patientId, minTs]
+  );
 
-  if (samples.length === 0) return getPatientTelemetryForRange(patientId, range);
+  if (!samples || samples.length === 0) return getPatientTelemetryForRange(patientId, range);
   return samples.map((sample) => ({
-    time: formatRealtimeClock(new Date(Number(sample.timestamp))),
-    timestamp: Number(sample.timestamp),
+    time: formatRealtimeClock(new Date(Number(sample.timestamp_ms))),
+    timestamp: Number(sample.timestamp_ms),
     svm: Number(sample.svm),
     roll: Number(sample.roll),
     pitch: Number(sample.pitch),
     yaw: Number(sample.yaw),
-    heartRate: Number(sample.heartRate),
+    heartRate: Number(sample.heart_rate),
     spo2: Number(sample.spo2),
   }));
 }
@@ -1483,11 +1528,11 @@ app.get('/api/database/status', (req: Request, res: Response) => {
 
   res.json({
     status: 'Aktif',
-    type: mongoRuntime.ready
-      ? 'MongoDB Atlas (Penyimpanan Persisten Lintas Deployment)'
+    type: mysqlRuntime.ready
+      ? 'MySQL Database (Penyimpanan Persisten Lintas Deployment)'
       : 'Database Persisten JSON (Penyimpanan Aman & Riwayat Real-Time)',
-    storage: mongoRuntime.ready ? 'MongoDB Atlas' : 'JSON fallback',
-    filePath: mongoRuntime.ready ? undefined : 'data/fallsense_db.json',
+    storage: mysqlRuntime.ready ? 'MySQL Database' : 'JSON fallback',
+    filePath: mysqlRuntime.ready ? undefined : 'data/fallsense_db.json',
     fileSizeKb,
     lastSaved: databaseLastSaved,
     counts: {
@@ -3328,7 +3373,7 @@ app.post('/api/notifications/confirm-all', async (req: Request, res: Response) =
 
 // Vite integration / Static files
   async function startServer() {
-  await connectMongoState();
+  await connectMysqlState();
   await loadDatabaseFromMongo();
   const adminAccountChanged = ensureCanonicalAdminAccount();
   if (adminAccountChanged) {
